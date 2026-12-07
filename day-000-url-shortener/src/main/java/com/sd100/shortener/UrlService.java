@@ -2,19 +2,22 @@ package com.sd100.shortener;
 
 import jakarta.transaction.Transactional;
 import lombok.RequiredArgsConstructor;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.regex.Pattern;
 
 @Service
 @RequiredArgsConstructor
 public class UrlService {
-
+    private static final Duration MAX_TTL = Duration.ofHours(24);
     private static final Pattern ALIAS = Pattern.compile("[A-Za-z0-9-]{3,32}");
     private final UrlRepository repo;
+    private final StringRedisTemplate redis;
 
     @Transactional
     public String shorten(String longUrl, String alias, Instant expiresAt) {
@@ -37,13 +40,30 @@ public class UrlService {
         return code;
     }
 
-    @Transactional
+    //@Transactional
+    //A transaction grabs a database connection the moment the method starts,
+    // before your code even checks Redis.
+    // Every cache hit would still hold a Postgres connection for no reason.
     public String resolve(String code) {
+        String key = "url:" + code;
+
+        String cached = redis.opsForValue().get(key);        // 1. try the cache
+        if (cached != null) {
+            return cached;                                    //    hit → no DB call
+        }
         UrlMapping m = repo.findById(code)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown code"));
         if (m.isExpired()) {
             throw new ResponseStatusException(HttpStatus.GONE, "Link expired");
         }
+        Duration ttl = MAX_TTL;                               // 3. store with a TTL
+        if (m.getExpiresAt() != null) {
+            Duration left = Duration.between(Instant.now(), m.getExpiresAt());
+            if (left.compareTo(ttl) < 0) {
+                ttl = left;
+            }
+        }
+        redis.opsForValue().set(key, m.getLongUrl(), ttl);
         return m.getLongUrl();
     }
 }
