@@ -66,4 +66,13 @@ public class UrlService {
         redis.opsForValue().set(key, m.getLongUrl(), ttl);
         return m.getLongUrl();
     }
+
+    @Transactional
+    public void delete(String code) {
+        if (!repo.existsById(code)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown code");
+        }
+        repo.deleteById(code);
+        redis.delete("url:" + code);
+    }
 }

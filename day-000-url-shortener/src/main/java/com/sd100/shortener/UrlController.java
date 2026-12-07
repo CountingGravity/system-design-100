@@ -40,4 +40,10 @@ public class UrlController {
                 .location(URI.create(service.resolve(code)))
                 .build();
     }
+
+    @DeleteMapping("/api/v1/urls/{code}")
+    public ResponseEntity<Void> delete(@PathVariable String code) {
+        service.delete(code);
+        return ResponseEntity.noContent().build();   // 204
+    }
 }
