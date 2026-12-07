@@ -2,6 +2,7 @@ package com.sd100.shortener;
 
 import jakarta.transaction.Transactional;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -13,8 +14,9 @@ import java.util.regex.Pattern;
 
 @Service
 @RequiredArgsConstructor
+@Slf4j
 public class UrlService {
-    private static final Duration MAX_TTL = Duration.ofHours(24);
+    private static final Duration MAX_TTL = Duration.ofSeconds(2);
     private static final Pattern ALIAS = Pattern.compile("[A-Za-z0-9-]{3,32}");
     private final UrlRepository repo;
     private final StringRedisTemplate redis;
@@ -51,12 +53,22 @@ public class UrlService {
         if (cached != null) {
             return cached;                                    //    hit → no DB call
         }
+
+        log.info("CACHE MISS -> Postgres for {}", code);
+        try {
+            Thread.sleep(50);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }  // TEMP: fake slow query
+
         UrlMapping m = repo.findById(code)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown code"));
         if (m.isExpired()) {
             throw new ResponseStatusException(HttpStatus.GONE, "Link expired");
         }
+
         Duration ttl = MAX_TTL;                               // 3. store with a TTL
+
         if (m.getExpiresAt() != null) {
             Duration left = Duration.between(Instant.now(), m.getExpiresAt());
             if (left.compareTo(ttl) < 0) {
