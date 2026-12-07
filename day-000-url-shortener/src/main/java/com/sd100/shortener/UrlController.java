@@ -1,13 +1,43 @@
 package com.sd100.shortener;
 
-import org.springframework.web.bind.annotation.RestController;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
+import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
 
-/**
- * TODO (step 4):
- *   POST /api/v1/urls   body {longUrl, alias?, expiresAt?}  -> 201 {shortUrl}
- *   GET  /{code}                                             -> 302 Location: longUrl (404 / 410 otherwise)
- * Decide: 301 or 302? Write your reasoning in the README.
- */
+import java.net.URI;
+import java.time.Instant;
+import java.util.Map;
+
 @RestController
+@RequiredArgsConstructor
 public class UrlController {
+
+    public record CreateUrlRequest(
+            @NotBlank @Size(max = 2048) String longUrl,
+            String alias,
+            Instant expiresAt) {}
+
+    private final UrlService service;
+    private final AppProperties props;
+
+
+    @PostMapping("/api/v1/urls")
+    public ResponseEntity<Map<String, String>> create(@Valid @RequestBody CreateUrlRequest req) {
+        String code = service.shorten(req.longUrl(), req.alias(), req.expiresAt());
+
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .body(Map.of("shortUrl", props.baseUrl() + "/" + code));
+    }
+
+    @GetMapping("/{code}")
+    public ResponseEntity<Void> redirect(@PathVariable String code) {
+        return ResponseEntity.status(HttpStatus.FOUND)          // 302
+                .location(URI.create(service.resolve(code)))
+                .build();
+    }
 }
