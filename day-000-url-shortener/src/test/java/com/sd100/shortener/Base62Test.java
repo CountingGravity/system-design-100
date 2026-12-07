@@ -29,4 +29,10 @@ class Base62Test {
         assertEquals(7, Base62.encode(3_521_614_606_207L).length());
         assertEquals(8, Base62.encode(3_521_614_606_208L).length());
     }
+
+    @Test
+    void aliasExperiment() {
+        System.out.println(Base62.decode("diwali-sale"));
+        System.out.println(Base62.decode("diwalisale"));
+    }
 }
