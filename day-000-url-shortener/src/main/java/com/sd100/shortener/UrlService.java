@@ -10,6 +10,9 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 @Service
@@ -20,6 +23,7 @@ public class UrlService {
     private static final Pattern ALIAS = Pattern.compile("[A-Za-z0-9-]{3,32}");
     private final UrlRepository repo;
     private final StringRedisTemplate redis;
+    private final ConcurrentHashMap<String, CompletableFuture<String>> inFlight = new ConcurrentHashMap<>();
 
     @Transactional
     public String shorten(String longUrl, String alias, Instant expiresAt) {
@@ -43,9 +47,7 @@ public class UrlService {
     }
 
     //@Transactional
-    //A transaction grabs a database connection the moment the method starts,
-    // before your code even checks Redis.
-    // Every cache hit would still hold a Postgres connection for no reason.
+    // Intentionally not transactional: cache hits should not need a database connection.
     public String resolve(String code) {
         String key = "url:" + code;
 
@@ -54,29 +56,21 @@ public class UrlService {
             return cached;                                    //    hit → no DB call
         }
 
-        log.info("CACHE MISS -> Postgres for {}", code);
-        try {
-            Thread.sleep(50);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }  // TEMP: fake slow query
-
-        UrlMapping m = repo.findById(code)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown code"));
-        if (m.isExpired()) {
-            throw new ResponseStatusException(HttpStatus.GONE, "Link expired");
+        CompletableFuture<String> mine = new CompletableFuture<>();
+        CompletableFuture<String> existing = inFlight.putIfAbsent(code, mine);
+        if (existing != null) {
+            return waitFor(existing);                          // someone is already loading → wait
         }
-
-        Duration ttl = MAX_TTL;                               // 3. store with a TTL
-
-        if (m.getExpiresAt() != null) {
-            Duration left = Duration.between(Instant.now(), m.getExpiresAt());
-            if (left.compareTo(ttl) < 0) {
-                ttl = left;
-            }
+        try {                                                  // I'm the loader
+            String url = loadFromDbAndCache(code, key);
+            mine.complete(url);                                // wake up everyone waiting
+            return url;
+        } catch (RuntimeException e) {
+            mine.completeExceptionally(e);                     // waiters get the same 404/410
+            throw e;
+        } finally {
+            inFlight.remove(code, mine);
         }
-        redis.opsForValue().set(key, m.getLongUrl(), ttl);
-        return m.getLongUrl();
     }
 
     @Transactional
@@ -86,5 +80,36 @@ public class UrlService {
         }
         repo.deleteById(code);
         redis.delete("url:" + code);
+    }
+
+    private String loadFromDbAndCache(String code, String key) {
+        log.info("CACHE MISS -> Postgres for {}", code);
+        try {
+            Thread.sleep(50);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }  // TEMP
+
+        UrlMapping m = repo.findById(code)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown code"));
+        if (m.isExpired()) {
+            throw new ResponseStatusException(HttpStatus.GONE, "Link expired");
+        }
+        Duration ttl = MAX_TTL;
+        if (m.getExpiresAt() != null) {
+            Duration left = Duration.between(Instant.now(), m.getExpiresAt());
+            if (left.compareTo(ttl) < 0) ttl = left;
+        }
+        redis.opsForValue().set(key, m.getLongUrl(), ttl);
+        return m.getLongUrl();
+    }
+
+    private String waitFor(CompletableFuture<String> f) {
+        try {
+            return f.join();
+        } catch (CompletionException e) {
+            if (e.getCause() instanceof RuntimeException re) throw re;
+            throw e;
+        }
     }
 }
