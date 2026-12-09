@@ -1,5 +1,6 @@
-package com.sd100.shortener;
+package com.sd100.shortener.repository;
 
+import com.sd100.shortener.domain.UrlMapping;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 

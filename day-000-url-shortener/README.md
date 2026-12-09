@@ -1,4 +1,13 @@
 # system-design-100
+## Code layout
+
+The URL shortener's Java code is grouped by responsibility under
+`com.sd100.shortener`: `api` contains HTTP endpoints, `config` contains
+application configuration, `domain` contains persisted models, `repository`
+contains data access, `service` contains business logic, and `util` contains
+shared utilities. The Spring Boot application class stays at the package root
+so component scanning includes each package.
+
 ## Design notes
 
 ### Requirements

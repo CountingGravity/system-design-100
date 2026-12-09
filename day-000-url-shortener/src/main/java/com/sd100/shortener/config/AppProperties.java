@@ -1,4 +1,4 @@
-package com.sd100.shortener;
+package com.sd100.shortener.config;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
