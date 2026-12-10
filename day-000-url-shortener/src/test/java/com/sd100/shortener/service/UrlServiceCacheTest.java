@@ -69,7 +69,7 @@ class UrlServiceCacheTest {
         when(redis.delete(anyString())).thenAnswer(invocation ->
                 cache.remove(invocation.getArgument(0)) != null);
 
-        service = new UrlService(repo, redis);
+        //service = new UrlService(repo, redis,);
     }
 
     @AfterEach

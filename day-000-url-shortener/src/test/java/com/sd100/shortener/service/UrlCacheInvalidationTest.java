@@ -63,6 +63,7 @@ class UrlCacheInvalidationTest {
                 .hasMessageContaining("404");
     }
 
+    //If the transaction is cancelled, the cache is left alone. This is why we wait for the commit
     @Test
     void rollbackKeepsOldValueInCache() {
         service.shorten("https://old.example", "roll", null);

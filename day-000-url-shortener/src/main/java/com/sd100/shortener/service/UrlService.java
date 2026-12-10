@@ -6,7 +6,6 @@ import com.sd100.shortener.util.Base62;
 import jakarta.transaction.Transactional;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.crossstore.ChangeSetPersister;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -16,9 +15,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.*;
 import java.util.regex.Pattern;
 
 @Service
@@ -26,9 +23,11 @@ import java.util.regex.Pattern;
 @Slf4j
 public class UrlService {
     private static final Duration MAX_TTL = Duration.ofHours(24);
+    private static final Duration MIN_TTL = Duration.ofSeconds(1);
     private static final Pattern ALIAS = Pattern.compile("[A-Za-z0-9-]{3,32}");
     private final UrlRepository repo;
     private final StringRedisTemplate redis;
+    private final CacheFillHook fillHook;
     private final ConcurrentHashMap<String, CompletableFuture<String>> inFlight = new ConcurrentHashMap<>();
 
     @Transactional
@@ -42,7 +41,7 @@ public class UrlService {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
                         "Alias must be 3-32 letters, digits or '-'");
             }
-            if (repo.existsById(alias)) {
+            if (repo.insertIfAbsent(alias ,longUrl,expiresAt)==0) {
                 log.warn("Alias already exists: alias={}", alias);
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "Alias already taken");
             }
@@ -50,7 +49,7 @@ public class UrlService {
         } else {
             do {
                 code = Base62.encode(repo.nextId());
-            } while (repo.existsById(code));       // skip ids that clash with an alias
+            } while (repo.insertIfAbsent(code ,longUrl,expiresAt)==0);       // skip ids that clash with an alias
         }
         log.debug("Saving URL mapping: code={}, expiresAt={}", code, expiresAt);
         repo.save(new UrlMapping(code, longUrl, expiresAt));
@@ -97,28 +96,12 @@ public class UrlService {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown code");
         }
         repo.deleteById(code);
-
-        //TODO Incorrect version
-        // Boolean deletedKeys = redis.delete("url:" + code);
-        // --> Reason
-        /*deleteById only queues the delete. Postgres doesn't apply it until the method returns and
-         the transaction commits. Until then, under READ_COMMITTED, other transactions still see the row.
-         So a request that arrives between your redis.delete and the commit misses the cache,
-         reads the still-visible row, and puts the deleted link back into Redis.
-         It then keeps redirecting until the TTL expires.*/
-
         evictAfterCommit(code);
         log.info("URL deleted: code={} ", code);
     }
 
     private String loadFromDbAndCache(String code, String key) {
         log.info("Loading URL from database: code={}", code);
-//        try {
-//            Thread.sleep(50);
-//        } catch (InterruptedException e) {
-//            Thread.currentThread().interrupt();
-//            log.warn("Database load delay interrupted: code={}", code);
-//        }  // TEMP
 
         UrlMapping m = repo.findById(code)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown code"));
@@ -131,6 +114,11 @@ public class UrlService {
             Duration left = Duration.between(Instant.now(), m.getExpiresAt());
             if (left.compareTo(ttl) < 0) ttl = left;
         }
+        if (ttl.compareTo(MIN_TTL) < 0) {
+            return m.getLongUrl();                              // ✅ about to expire: don't cache
+        }
+
+        fillHook.beforeCacheFill(code);
         redis.opsForValue().set(key, m.getLongUrl(), ttl);
         log.info("URL loaded and cached: code={}, ttlSeconds={}", code, ttl.getSeconds());
         return m.getLongUrl();
@@ -138,10 +126,18 @@ public class UrlService {
 
     private String waitFor(CompletableFuture<String> f) {
         try {
-            return f.join();
+            return f.get(2, TimeUnit.SECONDS);
         } catch (CompletionException e) {
             if (e.getCause() instanceof RuntimeException re) throw re;
             throw e;
+        } catch (TimeoutException e) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Try again");
+        }catch (ExecutionException e) {
+            if (e.getCause() instanceof RuntimeException re) throw re;
+            throw new IllegalStateException(e.getCause());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Interrupted");
         }
     }
 
@@ -156,7 +152,7 @@ public class UrlService {
         log.info("URL update registered: code={}", code);
     }
 
-    private void evictAfterCommit(String code) {
+    public void evictAfterCommit(String code) {
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override public void afterCommit() {
                 try {
