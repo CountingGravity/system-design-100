@@ -1,5 +1,6 @@
 package com.sd100.shortener.service;
 
+import com.sd100.shortener.cache.VersionedCache;
 import com.sd100.shortener.repository.UrlRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -26,6 +27,8 @@ class UrlCacheInvalidationTest {
     @Autowired
     UrlService service;
     @Autowired
+    VersionedCache cache;
+    @Autowired
     StringRedisTemplate redis;
     @Autowired
     TransactionTemplate tx;
@@ -35,7 +38,10 @@ class UrlCacheInvalidationTest {
     @BeforeEach
     void clean() {
         repo.deleteAll();
-        redis.getConnectionFactory().getConnection().serverCommands().flushAll();
+        var keys = redis.keys("url:*");                 // only our cache keys
+        if (keys != null && !keys.isEmpty()) {
+            redis.delete(keys);
+        }
         clearInvocations(repo);
     }
 
@@ -43,38 +49,49 @@ class UrlCacheInvalidationTest {
     void updateIsVisibleImmediately() {
         service.shorten("https://old.example", "promo", null);
         assertThat(service.resolve("promo")).isEqualTo("https://old.example");
-        assertThat(redis.hasKey("url:promo")).isTrue();              // cache is warm
+        assertThat(cache.get("promo").orElseThrow().url())
+                .isEqualTo("https://old.example");                       // cache is warm (v0)
 
         service.update("promo", "https://new.example");
 
-        assertThat(redis.hasKey("url:promo")).isFalse();             // evicted after commit
+        var note = cache.get("promo").orElseThrow();
+        assertThat(note.isTombstone()).isTrue();                         // tombstone, not a wipe
+        assertThat(note.version()).isEqualTo(1L);                        // carries the NEW version
+
         assertThat(service.resolve("promo")).isEqualTo("https://new.example");
+        assertThat(cache.get("promo").orElseThrow().url())
+                .isEqualTo("https://new.example");                       // fresh reader replaced it
     }
 
     @Test
     void deleteStopsRedirectsImmediately() {
         service.shorten("https://x.example", "gone", null);
-        service.resolve("gone");                                       // warm
+        service.resolve("gone");                                          // warm (v0)
         service.delete("gone");
 
-        assertThat(redis.hasKey("url:gone")).isFalse();
+        var note = cache.get("gone").orElseThrow();
+        assertThat(note.isTombstone()).isTrue();                         // tombstone v0 + 1
+        assertThat(note.version()).isEqualTo(1L);
+
         assertThatThrownBy(() -> service.resolve("gone"))
                 .isInstanceOf(ResponseStatusException.class)
                 .hasMessageContaining("404");
     }
 
-    //If the transaction is cancelled, the cache is left alone. This is why we wait for the commit
     @Test
     void rollbackKeepsOldValueInCache() {
         service.shorten("https://old.example", "roll", null);
-        service.resolve("roll");                                       // warm
+        service.resolve("roll");                                          // warm (v0)
 
         assertThatThrownBy(() -> tx.executeWithoutResult(status -> {
-            service.update("roll", "https://new.example");             // joins this transaction
-            throw new RuntimeException("boom");                        // → whole thing rolls back
+            service.update("roll", "https://new.example");
+            throw new RuntimeException("boom");
         })).hasMessage("boom");
 
-        assertThat(redis.opsForValue().get("url:roll")).isEqualTo("https://old.example");
+        var entry = cache.get("roll").orElseThrow();
+        assertThat(entry.isTombstone()).isFalse();                       // no tombstone: never committed
+        assertThat(entry.version()).isEqualTo(0L);
+        assertThat(entry.url()).isEqualTo("https://old.example");
         assertThat(service.resolve("roll")).isEqualTo("https://old.example");
     }
 
